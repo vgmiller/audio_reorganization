@@ -33,6 +33,9 @@ AUDIO_EXTENSIONS = {
 ILLEGAL_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WHITESPACE = re.compile(r'\s+')
 
+# Matches leading track numbers like "01 - ", "3. ", "12 ", "Track 04 - "
+TRACK_PREFIX = re.compile(r'^(?:[Tt]rack\s+)?(\d{1,3})\s*[\.\-\s]\s*')
+
 
 def safe_name(value: str, fallback: str = "Unknown") -> str:
     """Sanitize a metadata value for use as a file/folder name."""
@@ -61,10 +64,23 @@ def get_tag(tags, *keys: str, fallback: str = "") -> str:
     return fallback
 
 
+def extract_track_number(title: str) -> tuple[str | None, str]:
+    """
+    If the title starts with a track number prefix, return (number_str, clean_title).
+    Otherwise return (None, title) unchanged.
+    """
+    m = TRACK_PREFIX.match(title)
+    if m:
+        return m.group(1), title[m.end():].strip()
+    return None, title
+
+
 def read_metadata(path: Path) -> dict | None:
     """
-    Return a dict with artist, album, title for the given audio file.
+    Return a dict with artist, album, title, tracknumber for the given audio file.
     Returns None if the file can't be read or has no usable tags.
+    title is already stripped of any leading track-number prefix.
+    extracted_tracknum holds the number pulled from the title (or None).
     """
     try:
         tags = MutagenFile(path, easy=True)
@@ -74,19 +90,91 @@ def read_metadata(path: Path) -> dict | None:
     if tags is None:
         return None
 
+    raw_title = get_tag(tags, "title", fallback="")
+    extracted_tracknum, clean_title = extract_track_number(raw_title)
+
     return {
-        "artist": get_tag(tags, "artist", "albumartist", fallback=""),
-        "album":  get_tag(tags, "album", fallback=""),
-        "title":  get_tag(tags, "title", fallback=""),
+        "artist":             get_tag(tags, "artist", fallback=""),
+        "albumartist":        get_tag(tags, "albumartist", fallback=""),
+        "album":              get_tag(tags, "album", fallback=""),
+        "title":              clean_title,
+        "tracknumber":        get_tag(tags, "tracknumber", fallback=""),
+        "compilation":        get_tag(tags, "compilation", fallback=""),
+        "discnumber":         get_tag(tags, "discnumber", fallback=""),
+        "extracted_tracknum": extracted_tracknum,
     }
 
 
-def build_dest_path(output_root: Path, meta: dict, source_path: Path) -> Path:
-    """Construct the destination path from metadata."""
+def sync_metadata(source: Path, dest: Path, patches: dict[str, str]) -> None:
+    """
+    Copy every mutagen easy-tag from source onto dest, then apply patches.
+    Called after every file operation so metadata transfer is explicit rather
+    than relying on shutil.copy2 alone.
+    Non-easy fields (artwork, private atoms, etc.) are covered by the byte-level copy.
+    patches maps easy-tag key → value string; only non-empty values are written.
+    """
+    try:
+        src = MutagenFile(source, easy=True)
+        dst = MutagenFile(dest, easy=True)
+        if src is None or dst is None:
+            return
+
+        for key in list(dst.keys()):
+            del dst[key]
+
+        for key, value in src.items():
+            try:
+                dst[key] = value
+            except Exception:
+                pass
+
+        for key, value in patches.items():
+            if value:
+                dst[key] = [value] if not isinstance(value, list) else value
+
+        dst.save()
+    except Exception:
+        pass  # non-fatal; file is still reorganized correctly
+
+
+# albumartist values that signal a compilation regardless of individual track artists
+VARIOUS_ARTISTS = {"various artists", "va", "v/a", "various", "various artist"}
+
+
+def is_compilation(metas: list[dict]) -> bool:
+    """
+    Return True if the album represented by metas should be treated as a compilation.
+    Three signals, any one is sufficient:
+      1. Any track has a compilation=1 tag
+      2. albumartist is a known "Various Artists" string
+      3. More than one distinct track artist appears on the album
+    """
+    if any(m.get("compilation") == "1" for m in metas):
+        return True
+    for m in metas:
+        if m.get("albumartist", "").lower().strip() in VARIOUS_ARTISTS:
+            return True
+    artists = {m["artist"].lower() for m in metas if m["artist"]}
+    return len(artists) > 1
+
+
+def build_dest_path(output_root: Path, meta: dict, source_path: Path, compilation: bool = False) -> Path:
+    """Construct the destination path from metadata.
+
+    Regular:     <output>/<Artist>/<Album>/<Title>.ext
+    Compilation: <output>/<Album>/<Artist> - <Title>.ext
+    """
+    album = safe_name(meta["album"], "Unknown Album")
+    title = safe_name(meta["title"], source_path.stem)
+    ext   = source_path.suffix.lower()
+
+    if compilation:
+        artist   = safe_name(meta["artist"], "Unknown Artist")
+        filename = f"{artist} - {title}"[:150]
+        return output_root / album / (filename + ext)
+
     artist = safe_name(meta["artist"], "Unknown Artist")
-    album  = safe_name(meta["album"],  "Unknown Album")
-    title  = safe_name(meta["title"],  source_path.stem)
-    return output_root / artist / album / (title + source_path.suffix.lower())
+    return output_root / artist / album / (title + ext)
 
 
 def resolve_conflict(dest: Path) -> Path:
@@ -141,7 +229,6 @@ def run(args: argparse.Namespace) -> None:
     if not args.no_log:
         log_path = Path(args.log) if args.log else output / "reorganize.log"
 
-    # Create output dir now (even for dry-run, so the log can live there)
     if not args.dry_run:
         output.mkdir(parents=True, exist_ok=True)
 
@@ -155,20 +242,45 @@ def run(args: argparse.Namespace) -> None:
     log.info(f"Mode   : {'copy' if args.copy else 'move'}")
     log.info("-" * 60)
 
+    # --- Pass 1: read all metadata and group by album ---
     files = collect_audio_files(source)
-    log.info(f"Found {len(files)} audio file(s).")
+    log.info(f"Found {len(files)} audio file(s). Reading metadata...")
 
-    stats = {"moved": 0, "skipped": 0, "no_tags": 0, "errors": 0}
+    tagged:   list[tuple[Path, dict]] = []
+    no_tag:   list[Path]              = []
 
     for path in files:
         meta = read_metadata(path)
-
         if meta is None:
-            log.warning(f"NO TAGS  {path.name}")
-            stats["no_tags"] += 1
-            continue
+            no_tag.append(path)
+        else:
+            tagged.append((path, meta))
 
-        dest = build_dest_path(output, meta, path)
+    for path in no_tag:
+        log.warning(f"NO TAGS  {path.name}")
+
+    # Group by normalized album name so we can check artist diversity per album
+    albums: dict[str, list[tuple[Path, dict]]] = {}
+    for path, meta in tagged:
+        key = meta["album"].lower() or "__no_album__"
+        albums.setdefault(key, []).append((path, meta))
+
+    compilation_albums: set[str] = set()
+    for key, entries in albums.items():
+        if is_compilation([m for _, m in entries]):
+            compilation_albums.add(key)
+            album_display = entries[0][1]["album"] or key
+            log.info(f"  COMPILATION detected: {album_display}")
+
+    log.info("-" * 60)
+
+    # --- Pass 2: process files ---
+    stats = {"moved": 0, "no_tags": len(no_tag), "errors": 0}
+
+    for path, meta in tagged:
+        album_key  = meta["album"].lower() or "__no_album__"
+        compilation = album_key in compilation_albums
+        dest = build_dest_path(output, meta, path, compilation=compilation)
 
         if dest.exists() and not args.overwrite:
             dest = resolve_conflict(dest)
@@ -176,8 +288,16 @@ def run(args: argparse.Namespace) -> None:
         rel_src  = path.relative_to(source) if path.is_relative_to(source) else path
         rel_dest = dest.relative_to(output) if dest.is_relative_to(output) else dest
 
+        extracted = meta["extracted_tracknum"]
+        patches   = {}
+        if extracted and not meta["tracknumber"]:
+            patches["tracknumber"] = extracted
+        if meta["discnumber"]:
+            patches["discnumber"] = meta["discnumber"]
+
         if args.dry_run:
-            log.info(f"  WOULD {'COPY' if args.copy else 'MOVE'}  {rel_src}  →  {rel_dest}")
+            tag_note = f"  [will set tracknumber={extracted}]" if "tracknumber" in patches else ""
+            log.info(f"  WOULD {'COPY' if args.copy else 'MOVE'}  {rel_src}  →  {rel_dest}{tag_note}")
             stats["moved"] += 1
             continue
 
@@ -187,6 +307,7 @@ def run(args: argparse.Namespace) -> None:
                 shutil.copy2(path, dest)
             else:
                 shutil.move(str(path), dest)
+            sync_metadata(path if args.copy else dest, dest, patches)
             log.info(f"  OK  {rel_src}  →  {rel_dest}")
             stats["moved"] += 1
         except Exception as exc:
